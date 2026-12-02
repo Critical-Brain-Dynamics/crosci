@@ -1,7 +1,18 @@
 # This file is part of crosci, licensed under the Academic Public License.
 # See LICENSE.txt for more details.
+# Changed 2 December 2026 (Simon-Shlomo Poil), DFA and compute_band_biomarkers
+# only: the signal-length check compares the largest window used, in samples
+# (an integer), with the signal; 1- and 2-sample windows are dropped from the
+# grid with a warning; a fit range with fewer than 2 windows gives NaN with a
+# warning; a window equal to the signal length is one window; a non-finite
+# result warns; the bad_idxes docstring describes indices; compute_band_biomarkers
+# (and so compute_spectrum_biomarkers) accepts a whole-number float sampling
+# frequency, refuses an invalid one before filtering, and for a recording too
+# short for the largest window warns and keeps NaN DFA, as upstream (power and
+# fE/I unchanged).
 
 import multiprocessing
+import warnings
 
 import mne
 import numpy as np
@@ -186,8 +197,8 @@ def DFA(
         if set to True, then windows are generated with an overlap of 50%
     runtime: string
         can take either value 'c' or 'python'. note that 'c' code is 10 times faster
-    bad_idxes: array, shape(n_channels)
-        channels to ignore from computation are marked with 1, the rest with 0. can also be empty list,
+    bad_idxes: list of int
+        indices of the channels to ignore (their outputs are NaN). can also be empty list,
         case in which all channels are computed
 
     Returns
@@ -218,22 +229,46 @@ def DFA(
     assert compute_interval[0] >= 0.1 and compute_interval[1] <= 1000, (
         "ComputeInterval should be between 0.1 and 1000 seconds"
     )
-    assert compute_interval[1] / sampling_frequency <= num_timepoints, (
-        "ComputeInterval should not extend beyond the length of the signal"
-    )
+    window_sizes = _dfa_window_sizes(sampling_frequency, compute_interval)
+    if window_sizes[-1] > num_timepoints:
+        raise ValueError(
+            "the largest DFA window (%d samples) is longer than the signal (%d samples)"
+            % (window_sizes[-1], num_timepoints)
+        )
 
-    # compute DFA window sizes for the given CalcInterval
-    window_sizes = np.floor(np.logspace(-1, 3, 81) * sampling_frequency).astype(
-        int
-    )  # %logspace from 0.1 seccond (10^-1) to 1000 (10^3) seconds
-
-    # make sure there are no duplicates after rounding
-    window_sizes = np.sort(np.unique(window_sizes))
-
-    window_sizes = window_sizes[
-        (window_sizes >= compute_interval[0] * sampling_frequency)
-        & (window_sizes <= compute_interval[1] * sampling_frequency)
-    ]
+    # fit range: positions of the first and last window sizes used for fitting
+    first_candidates = np.argwhere(window_sizes >= fit_interval[0] * sampling_frequency)
+    last_candidates = np.argwhere(window_sizes <= fit_interval[1] * sampling_frequency)
+    fit_ok = len(first_candidates) > 0 and len(last_candidates) > 0
+    if fit_ok:
+        fit_interval_first_window = first_candidates[0][0]
+        fit_interval_last_window = last_candidates[-1][0]
+        # take the previous to the first window size if the difference between the lower end of fitting and
+        # the previous window is no more than 1% of the lower end of fitting and if the difference between the lower
+        # end of fitting and the previous window is less than the difference between the lower end of fitting and the current first window
+        if fit_interval_first_window > 0 and (
+            np.abs(
+                window_sizes[fit_interval_first_window - 1] / sampling_frequency
+                - fit_interval[0]
+            )
+            <= fit_interval[0] / 100
+        ):
+            if np.abs(
+                window_sizes[fit_interval_first_window - 1] / sampling_frequency
+                - fit_interval[0]
+            ) < np.abs(
+                window_sizes[fit_interval_first_window] / sampling_frequency
+                - fit_interval[0]
+            ):
+                fit_interval_first_window = fit_interval_first_window - 1
+        fit_ok = fit_interval_last_window - fit_interval_first_window + 1 >= 2
+    if not fit_ok:
+        warnings.warn(
+            "the DFA fit range %s s holds fewer than 2 window sizes, so no line "
+            "can be fit; DFA is NaN" % (list(fit_interval),),
+            RuntimeWarning,
+            stacklevel=2,
+        )
 
     dfa_array = np.zeros(num_chans)
     dfa_array[:] = np.nan
@@ -242,91 +277,110 @@ def DFA(
     fluctuations = np.zeros((num_chans, len(window_sizes)))
     fluctuations[:] = np.nan
 
-    if max(window_sizes) <= num_timepoints:
-        for ch_idx in range(num_chans):
-            if channels_to_ignore[ch_idx]:
-                continue
+    for ch_idx in range(num_chans):
+        if channels_to_ignore[ch_idx]:
+            continue
 
-            signal_for_channel = signal[ch_idx, :]
+        signal_for_channel = signal[ch_idx, :]
 
-            if runtime == "c":
-                [window_sizes, fluctuations_channel] = run_DFA(
-                    signal_for_channel - np.mean(signal_for_channel),
-                    sampling_frequency,
-                    overlap,
-                    window_sizes,
-                )
-                fluctuations[ch_idx, :] = fluctuations_channel
-            elif runtime == "python":
-                for i_window_size in range(len(window_sizes)):
-                    if overlap:
-                        window_overlap = 0.5
-                    else:
-                        window_overlap = 0
+        if runtime == "c":
+            [window_sizes, fluctuations_channel] = run_DFA(
+                signal_for_channel - np.mean(signal_for_channel),
+                sampling_frequency,
+                overlap,
+                window_sizes,
+            )
+            fluctuations[ch_idx, :] = fluctuations_channel
+        elif runtime == "python":
+            for i_window_size in range(len(window_sizes)):
+                if overlap:
+                    window_overlap = 0.5
+                else:
+                    window_overlap = 0
 
-                    window_size = window_sizes[i_window_size]
-                    window_offset = np.floor(window_size * (1 - window_overlap))
+                window_size = window_sizes[i_window_size]
+                window_offset = np.floor(window_size * (1 - window_overlap))
+                if window_size == length_signal:
+                    # the whole signal is one window
+                    all_window_index = np.arange(length_signal)[np.newaxis, :]
+                else:
                     all_window_index = _create_window_indices(
                         length_signal, window_sizes[i_window_size], window_offset
                     )
-                    # First we convert the time series into a series of fluctuations y(i) around the mean.
-                    demeaned_signal = signal_for_channel - np.mean(signal_for_channel)
-                    # Then we integrate the above fluctuation time series ('y').
-                    signal_profile = np.cumsum(demeaned_signal)
+                # First we convert the time series into a series of fluctuations y(i) around the mean.
+                demeaned_signal = signal_for_channel - np.mean(signal_for_channel)
+                # Then we integrate the above fluctuation time series ('y').
+                signal_profile = np.cumsum(demeaned_signal)
 
-                    x_signal = signal_profile[all_window_index]
+                x_signal = signal_profile[all_window_index]
 
-                    # Calculate local trend, as the line of best fit within the time window -> fluc is the sum of squared residuals
-                    _, fluc, _, _, _ = np.polyfit(
-                        np.arange(window_size), np.transpose(x_signal), deg=1, full=True
-                    )
-
-                    # Peng's formula - Convert to root-mean squared error, from squared error
-                    # det_fluc = np.sqrt(np.mean(fluc / window_size))
-                    # Richard's formula
-                    det_fluc = np.mean(np.sqrt(fluc / window_size))
-                    fluctuations[ch_idx, i_window_size] = det_fluc
-
-            # get the positions of the first and last window sizes used for fitting
-            fit_interval_first_window = np.argwhere(
-                window_sizes >= fit_interval[0] * sampling_frequency
-            )[0][0]
-            fit_interval_last_window = np.argwhere(
-                window_sizes <= fit_interval[1] * sampling_frequency
-            )[-1][0]
-
-            # take the previous to the first window size if the difference between the lower end of fitting and
-            # the previous window is no more than 1% of the lower end of fitting and if the difference between the lower
-            # end of fitting and the previous window is less than the difference between the lower end of fitting and the current first window
-            if (
-                np.abs(
-                    window_sizes[fit_interval_first_window - 1] / sampling_frequency
-                    - fit_interval[0]
+                # Calculate local trend, as the line of best fit within the time window -> fluc is the sum of squared residuals
+                _, fluc, _, _, _ = np.polyfit(
+                    np.arange(window_size), np.transpose(x_signal), deg=1, full=True
                 )
-                <= fit_interval[0] / 100
-            ):
-                if np.abs(
-                    window_sizes[fit_interval_first_window - 1] / sampling_frequency
-                    - fit_interval[0]
-                ) < np.abs(
-                    window_sizes[fit_interval_first_window] / sampling_frequency
-                    - fit_interval[0]
-                ):
-                    fit_interval_first_window = fit_interval_first_window - 1
 
-            x = np.log10(
-                window_sizes[fit_interval_first_window : fit_interval_last_window + 1]
+                # Peng's formula - Convert to root-mean squared error, from squared error
+                # det_fluc = np.sqrt(np.mean(fluc / window_size))
+                # Richard's formula
+                det_fluc = np.mean(np.sqrt(fluc / window_size))
+                fluctuations[ch_idx, i_window_size] = det_fluc
+
+        if not fit_ok:
+            continue
+        x = np.log10(
+            window_sizes[fit_interval_first_window : fit_interval_last_window + 1]
+        )
+        y = np.log10(
+            fluctuations[
+                ch_idx, fit_interval_first_window : fit_interval_last_window + 1
+            ]
+        )
+        model = np.polyfit(x, y, 1)
+        dfa_intercept[ch_idx] = model[1]
+        dfa_array[ch_idx] = model[0]
+        if not (np.isfinite(model[0]) and np.isfinite(model[1])):
+            warnings.warn(
+                "DFA result for channel %d is not finite (NaN or inf in the signal, "
+                "a constant signal, or overflow)" % ch_idx,
+                RuntimeWarning,
+                stacklevel=2,
             )
-            y = np.log10(
-                fluctuations[
-                    ch_idx, fit_interval_first_window : fit_interval_last_window + 1
-                ]
-            )
-            model = np.polyfit(x, y, 1)
-            dfa_intercept[ch_idx] = model[1]
-            dfa_array[ch_idx] = model[0]
 
     return (dfa_array, window_sizes, fluctuations, dfa_intercept)
+
+
+def _dfa_window_sizes(sampling_frequency, compute_interval):
+    """DFA window sizes (in samples) for compute_interval (in seconds).
+
+    The grid is logarithmic from 0.1 to 1000 s (81 points), rounded down to
+    whole samples and deduplicated. 1- and 2-sample windows are dropped with
+    a warning (a line through two points fits exactly, so their fluctuation
+    is rounding noise); no window of 3 samples or more is an error.
+    """
+    # logspace from 0.1 second (10^-1) to 1000 (10^3) seconds
+    window_sizes = np.floor(np.logspace(-1, 3, 81) * sampling_frequency).astype(int)
+    # make sure there are no duplicates after rounding
+    window_sizes = np.sort(np.unique(window_sizes))
+    window_sizes = window_sizes[
+        (window_sizes >= compute_interval[0] * sampling_frequency)
+        & (window_sizes <= compute_interval[1] * sampling_frequency)
+    ]
+    dropped = window_sizes[window_sizes < 3]
+    window_sizes = window_sizes[window_sizes >= 3]
+    if len(dropped) > 0 and len(window_sizes) > 0:
+        warnings.warn(
+            "DFA windows of %s sample(s) dropped from the grid; windows must be at "
+            "least 3 samples (raise compute_interval[0] or the sampling frequency)"
+            % ", ".join(str(w) for w in dropped),
+            RuntimeWarning,
+            stacklevel=3,
+        )
+    if len(window_sizes) == 0:
+        raise ValueError(
+            "compute_interval %s s holds no DFA window of 3 samples or more"
+            % (list(compute_interval),)
+        )
+    return window_sizes
 
 
 def get_frequency_bins(frequency_range):
@@ -674,6 +728,20 @@ def compute_band_biomarkers(
     fit_interval = get_DFA_fitting_interval(frequency_range)
     DFA_compute_interval = fit_interval
 
+    # 1 s is cut at each edge after filtering, which needs a positive,
+    # whole number of samples per second; check before the costly filter
+    fs = float(sampling_frequency)
+    if not (np.isfinite(fs) and fs > 0):
+        raise ValueError(
+            "sampling_frequency must be positive and finite (got %r)"
+            % (sampling_frequency,)
+        )
+    if not fs.is_integer():
+        raise ValueError(
+            "sampling_frequency must be a whole number of Hz here (got %r): "
+            "1 s is cut at each edge" % (sampling_frequency,)
+        )
+
     # Filter signal in the given frequency bin
     filtered_signal = mne.filter.filter_data(
         data=signal_matrix,
@@ -690,8 +758,9 @@ def compute_band_biomarkers(
         verbose=0,
     )
 
+    edge_samples = int(sampling_frequency)
     filtered_signal = filtered_signal[
-        :, 1 * sampling_frequency : filtered_signal.shape[1] - 1 * sampling_frequency
+        :, 1 * edge_samples : filtered_signal.shape[1] - 1 * edge_samples
     ]
     num_channels, num_timepoints = np.shape(filtered_signal)
 
@@ -709,15 +778,32 @@ def compute_band_biomarkers(
             "Computing DFA for frequency range: %.2f - %.2f Hz"
             % (frequency_range[0], frequency_range[1])
         )
-        (dfa_array, window_sizes, fluctuations, dfa_intercept) = DFA(
-            amplitude_envelope,
-            sampling_frequency,
-            fit_interval,
-            DFA_compute_interval,
-            overlap,
-            runtime,
-            bad_idxes,
-        )
+        largest_window = _dfa_window_sizes(sampling_frequency, DFA_compute_interval)[-1]
+        if largest_window > num_timepoints:
+            # as upstream: power and fE/I are still computed, DFA is NaN
+            warnings.warn(
+                "DFA for %.2f - %.2f Hz is NaN: the largest DFA window (%d samples) is "
+                "longer than the envelope (%d samples, the recording less 1 s at each edge)"
+                % (
+                    frequency_range[0],
+                    frequency_range[1],
+                    largest_window,
+                    num_timepoints,
+                ),
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            dfa_array = np.full(num_channels, np.nan)
+        else:
+            (dfa_array, window_sizes, fluctuations, dfa_intercept) = DFA(
+                amplitude_envelope,
+                sampling_frequency,
+                fit_interval,
+                DFA_compute_interval,
+                overlap,
+                runtime,
+                bad_idxes,
+            )
         output["DFA"] = dfa_array
 
     if "fEI" in biomarkers_to_compute:

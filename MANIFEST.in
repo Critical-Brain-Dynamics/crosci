@@ -1,3 +1,5 @@
+# Changed 2 December 2026 (Simon-Shlomo Poil): tests/data is kept out of the sdist.
 recursive-include src/crosci *.c
 recursive-include src/crosci *.pyx
 include LICENSE.txt
+prune tests/data
