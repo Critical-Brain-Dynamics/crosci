@@ -1,3 +1,5 @@
+# Changed 2 December 2026 (Simon-Shlomo Poil): pytest added to the dev
+# dependencies and a test dependency group.
 [project]
 name = "crosci"
 description = "Biomarkers of Critical Oscillations"
@@ -42,7 +44,8 @@ requires = ["setuptools", "cython", "setuptools-scm"]
 build-backend = "setuptools.build_meta"
 
 [dependency-groups]
-dev = ["pre-commit", "ruff", "cibuildwheel"]
+dev = ["pre-commit", "ruff", "cibuildwheel", "pytest"]
+test = ["pytest"]
 
 [tool.ruff.lint]
 extend-select = ["I"]
