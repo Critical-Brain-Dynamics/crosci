@@ -7,7 +7,9 @@ import mne
 import numpy as np
 from joblib import Parallel, delayed
 from mne.filter import next_fast_len
+from scipy.optimize import minimize
 from scipy.signal import hilbert
+from scipy.stats import expon
 
 from .outliers import generalizedESD
 from .run_DFA import run_DFA
@@ -329,6 +331,150 @@ def DFA(
     return (dfa_array, window_sizes, fluctuations, dfa_intercept)
 
 
+_BISTABILITY_BIOMARKERS = ("BiS", "E/I_HPP", "E+I_HLS")
+
+
+def Bistability(signal, bin_num=200, bad_idxes=()):
+    """Calculate bistability biomarkers from a band-filtered amplitude envelope.
+
+    Parameters
+    ----------
+    signal : array, shape (n_channels, n_times)
+        Amplitude envelope for all channels. Before calling this function, compute
+        the envelope before downsampling to the nearest multiple of 10 Hz to
+        five times the band's upper frequency (only if below the original
+        sampling frequency), then trim one second from each end. The envelope
+        is squared and divided by each channel's median power internally.
+    bin_num : int
+        Number of log-power histogram bins used for peak separation. Default 200.
+    bad_idxes : list[int]
+        Indices of channels to ignore. Their outputs will be NaN.
+
+    Returns
+    -------
+    bis : array, shape (n_channels,)
+        BiS: log10 of the BIC improvement of a biexponential over an exponential
+        power distribution, with likelihoods normalized to 100000 samples.
+        Returns zero when the improvement is nonpositive.
+    hpp : array, shape (n_channels,)
+        E/I_HPP: mixture weight of the lower-rate (higher-power) exponential.
+    hls : array, shape (n_channels,)
+        E+I_HLS: separation of the component peaks in log10-power units.
+
+    Notes
+    -----
+    Fits single-exponential and biexponential power distributions. Nonfinite
+    and nonpositive normalized power samples are excluded. With fewer than ten
+    valid samples, returns BiS=0 and NaN for the other two metrics. If the
+    optimizer fails, uses the initial single-exponential fit.
+    """
+    signal = np.asarray(signal, dtype=float)
+    if signal.ndim != 2:
+        raise ValueError("Expected a channel-by-time amplitude envelope array")
+    if (
+        isinstance(bin_num, (bool, np.bool_))
+        or not isinstance(bin_num, (int, np.integer))
+        or bin_num < 2
+    ):
+        raise ValueError("bin_num must be an integer of at least 2")
+
+    output = np.full((3, signal.shape[0]), np.nan)
+    good = np.ones(signal.shape[0], dtype=bool)
+    good[list(bad_idxes)] = False
+    for ch_idx in np.flatnonzero(good):
+        power = np.square(signal[ch_idx])
+        median_power = np.median(power) if power.size else 1.0
+        if not np.isfinite(median_power) or median_power <= 0:
+            median_power = 1.0
+        output[:, ch_idx] = _get_bistability_metrics(power / median_power, bin_num)
+    return tuple(output)
+
+
+def _get_bistability_metrics(
+    data: np.ndarray, bin_num: int
+) -> tuple[float, float, float]:
+    data = np.asarray(data, dtype=float)
+    data = data[np.isfinite(data) & (data > 0.0)]
+    if data.size < 10:
+        return 0.0, np.nan, np.nan
+
+    eps = np.finfo(float).tiny
+
+    def biexppdf(
+        x: np.ndarray, gamma1: float, gamma2: float, delta: float
+    ) -> np.ndarray:
+        return np.maximum(
+            eps,
+            delta * gamma1 * np.exp(-gamma1 * x)
+            + (1.0 - delta) * gamma2 * np.exp(-gamma2 * x),
+        )
+
+    def biexppdf_log(
+        y: np.ndarray, gamma1: float, gamma2: float, delta: float
+    ) -> np.ndarray:
+        x = np.exp(y)
+        return biexppdf(x, gamma1, gamma2, delta) * x
+
+    def objective(params: np.ndarray) -> float:
+        gamma1 = float(np.exp(params[0]))
+        gamma2 = float(np.exp(params[1]))
+        delta = float(np.clip(params[2], 0.0, 1.0))
+        if gamma1 > gamma2:
+            return np.inf
+        pdf = biexppdf(data, gamma1, gamma2, delta)
+        return float(-np.sum(np.log(pdf)))
+
+    _, scale = expon.fit(data, floc=0)
+    gamma0 = 1.0 / scale
+
+    x0 = np.array([np.log(gamma0), np.log(gamma0), 0.5], dtype=float)
+    result = minimize(
+        objective,
+        x0=x0,
+        method="Nelder-Mead",
+        bounds=[(-20.0, 10.0), (-20.0, 10.0), (0.0, 1.0)],
+    )
+    params = result.x if result.success else x0
+
+    gamma1 = float(np.exp(params[0]))
+    gamma2 = float(np.exp(params[1]))
+    delta1 = float(np.clip(params[2], 0.0, 1.0))
+
+    log_data = np.log(data)
+    _, bin_edges = np.histogram(log_data, bins=bin_num, density=True)
+    centers = (bin_edges[:-1] + bin_edges[1:]) / 2.0
+    x_values = np.linspace(log_data.min(), log_data.max(), bin_num)
+
+    bi_m_log1x = biexppdf_log(centers, gamma1, 0.0, delta1)
+    bi_m_log2x = biexppdf_log(centers, 0.0, gamma2, delta1)
+    denom = np.sum(bi_m_log1x + bi_m_log2x)
+    if denom <= 0:
+        peak_distance = np.nan
+    else:
+        bi_m_log1 = bi_m_log1x / denom
+        bi_m_log2 = bi_m_log2x / denom
+        peaks = np.sort(np.array([np.argmax(bi_m_log1), np.argmax(bi_m_log2)]))
+        peak_logs = np.squeeze(x_values[peaks])
+        peak_distance = (
+            float((peak_logs[1] - peak_logs[0]) / np.log(10.0))
+            if np.size(peak_logs) == 2
+            else np.nan
+        )
+
+    loglike_exp = -expon.nnlf((0, scale), data)
+    loglike_biexp = np.sum(np.log(biexppdf(data, gamma1, gamma2, delta1)))
+
+    n = len(data)
+    fixed_n = 100000
+    bic_biexp = -2.0 * (loglike_biexp / n * fixed_n) + 3.0 * np.log(fixed_n)
+    bic_exp = -2.0 * (loglike_exp / n * fixed_n) + 1.0 * np.log(fixed_n)
+    delta_bic = bic_exp - bic_biexp
+    bis = float(np.log10(delta_bic)) if delta_bic > 0 else 0.0
+
+    hpp = delta1
+    return bis, hpp, peak_distance
+
+
 def get_frequency_bins(frequency_range):
     """Get frequency bins for the frequency range of interest.
 
@@ -480,18 +626,23 @@ def compute_power_biomarkers(
         raise ValueError("scaling must be positive and finite")
 
     bands = np.asarray(frequency_bins, dtype=float)
-    if (bands.ndim != 2 or bands.shape[1] != 2 or len(bands) == 0
-            or not np.all(np.isfinite(bands))
-            or np.any(bands[:, 0] < 0)
-            or np.any(bands[:, 0] >= bands[:, 1])
-            or np.any(bands[:, 1] > sampling_frequency / 2)):
+    if (
+        bands.ndim != 2
+        or bands.shape[1] != 2
+        or len(bands) == 0
+        or not np.all(np.isfinite(bands))
+        or np.any(bands[:, 0] < 0)
+        or np.any(bands[:, 0] >= bands[:, 1])
+        or np.any(bands[:, 1] > sampling_frequency / 2)
+    ):
         raise ValueError("Frequency ranges must satisfy 0 <= low < high <= Nyquist")
 
     good = np.ones(signal_matrix.shape[0], dtype=bool)
     good[list(bad_idxes)] = False
     output = {
         name: np.full((signal_matrix.shape[0], len(bands)), np.nan)
-        for name in _POWER_BIOMARKERS if name in biomarkers_to_compute
+        for name in _POWER_BIOMARKERS
+        if name in biomarkers_to_compute
     }
     if not np.any(good) or not output:
         return output
@@ -502,9 +653,14 @@ def compute_power_biomarkers(
     if n_fft < 2:
         raise ValueError("Welch segment must contain at least two samples")
     psd, freqs = mne.time_frequency.psd_array_welch(
-        signal_matrix[good], sfreq=sampling_frequency,
-        n_fft=n_fft, n_per_seg=n_fft, n_overlap=n_fft // 2,
-        window="hamming", average="mean", verbose=False,
+        signal_matrix[good],
+        sfreq=sampling_frequency,
+        n_fft=n_fft,
+        n_per_seg=n_fft,
+        n_overlap=n_fft // 2,
+        window="hamming",
+        average="mean",
+        verbose=False,
     )
     psd = psd * scaling**2
     width = freqs[1] - freqs[0]
@@ -516,7 +672,9 @@ def compute_power_biomarkers(
     for b, (lo, hi) in enumerate(bands):
         mask = (freqs >= lo) & (freqs < hi)
         if not np.any(mask):
-            raise ValueError("Frequency range contains no Welch bins; increase n_fft_seconds")
+            raise ValueError(
+                "Frequency range contains no Welch bins; increase n_fft_seconds"
+            )
         abs_lin[:, b] = psd[:, mask].sum(axis=-1) * width
 
     if "band_power" in biomarkers_to_compute:
@@ -543,17 +701,29 @@ def compute_spectrum_biomarkers(
     overlap=True,
     runtime="c",
     bad_idxes=[],
-    biomarkers_to_compute=["absolute_power_db", "relative_power","fEI", "DFA"],
+    biomarkers_to_compute=[
+        "absolute_power_db",
+        "relative_power",
+        "fEI",
+        "DFA",
+        "BiS",
+        "E/I_HPP",
+        "E+I_HLS",
+    ],
     n_fft_seconds=10.0,
     scaling=1.0,
+    bin_num=200,
 ):
-    """Compute DFA, fEI, and power biomarkers for the frequencies provided.
+    """Compute DFA, fEI, power, and bistability biomarkers across frequencies.
     Parameters
     ----------
     signal_matrix : array, shape (n_channels,n_times)
         The signal to compute biomarkers for.
     biomarkers_to_compute: list[str]
-        Contains the list of biomarkers to be computed. Options are DFA, fEI, band_power, absolute_power_db, relative_power
+        Options are DFA, fEI, band_power, absolute_power_db, relative_power,
+        BiS, E/I_HPP, and E+I_HLS. All except band_power are returned by default.
+        Requesting any bistability metric computes all three using one shared
+        fit per channel and band, but returns only the requested metrics.
         If fEI is mentioned, DFA is computed by default
     sampling_frequency : float
         The sample frequency in Hz.
@@ -573,6 +743,8 @@ def compute_spectrum_biomarkers(
     n_fft_seconds, scaling : optional
         Welch segment duration and amplitude scale. See compute_power_biomarkers.
         Only used for power biomarkers.
+    bin_num : int
+        Log-power histogram bins for bistability peak separation. Default 200.
 
     Returns
     -------
@@ -580,6 +752,7 @@ def compute_spectrum_biomarkers(
         Requested biomarkers, each with shape (n_channels, n_frequency_bins).
         fEI also includes DFA. Power outputs are band_power,
         absolute_power_db, and relative_power; see compute_power_biomarkers.
+        Bistability outputs are BiS, E/I_HPP, and E+I_HLS; see Bistability.
     """
 
     num_channels, num_timepoints = np.shape(signal_matrix)
@@ -588,13 +761,21 @@ def compute_spectrum_biomarkers(
 
     output = {}
     if any(name in biomarkers_to_compute for name in _POWER_BIOMARKERS):
-        output.update(compute_power_biomarkers(
-            signal_matrix, sampling_frequency, spectrum_frequency_range,
-            bad_idxes=bad_idxes, biomarkers_to_compute=biomarkers_to_compute,
-            n_fft_seconds=n_fft_seconds, scaling=scaling,
-        ))
+        output.update(
+            compute_power_biomarkers(
+                signal_matrix,
+                sampling_frequency,
+                spectrum_frequency_range,
+                bad_idxes=bad_idxes,
+                biomarkers_to_compute=biomarkers_to_compute,
+                n_fft_seconds=n_fft_seconds,
+                scaling=scaling,
+            )
+        )
     envelope_biomarkers = [
-        name for name in biomarkers_to_compute if name in ("DFA", "fEI")
+        name
+        for name in biomarkers_to_compute
+        if name in ("DFA", "fEI") + _BISTABILITY_BIOMARKERS
     ]
     if not envelope_biomarkers:
         return output
@@ -602,6 +783,9 @@ def compute_spectrum_biomarkers(
         output["DFA"] = np.zeros((num_channels, len(frequency_bins)))
     if "fEI" in biomarkers_to_compute:
         output["fEI"] = np.zeros((num_channels, len(frequency_bins)))
+    for name in _BISTABILITY_BIOMARKERS:
+        if name in biomarkers_to_compute:
+            output[name] = np.full((num_channels, len(frequency_bins)), np.nan)
 
     for idx_frequency, frequency_bin in enumerate(frequency_bins):
         output_band = compute_band_biomarkers(
@@ -612,12 +796,10 @@ def compute_spectrum_biomarkers(
             runtime=runtime,
             bad_idxes=bad_idxes,
             biomarkers_to_compute=envelope_biomarkers,
+            bin_num=bin_num,
         )
-        if "DFA" in biomarkers_to_compute or "fEI" in biomarkers_to_compute:
-            output["DFA"][:, idx_frequency] = output_band["DFA"]
-
-        if "fEI" in biomarkers_to_compute:
-            output["fEI"][:, idx_frequency] = output_band["fEI"]
+        for name, values in output_band.items():
+            output[name][:, idx_frequency] = values
 
     return output
 
@@ -629,15 +811,19 @@ def compute_band_biomarkers(
     overlap=True,
     runtime="c",
     bad_idxes=[],
-    biomarkers_to_compute=["fEI", "DFA"],
+    biomarkers_to_compute=["fEI", "DFA", "BiS", "E/I_HPP", "E+I_HLS"],
+    bin_num=200,
 ):
-    """Compute spectral DFA and fEI for a frequency band
+    """Compute DFA, fEI, and bistability biomarkers for a frequency band.
     Parameters
     ----------
     signal_matrix : array, shape (n_channels,n_times)
-        The signal to compute DFA and fEI for.
+        The signal to compute biomarkers for.
     biomarkers_to_compute: list[str]
-        Contains the list of biomarkers to be computed. Options are DFA, fEI
+        Options are DFA, fEI, BiS, E/I_HPP, and E+I_HLS.
+        All five are returned by default. Requesting any bistability metric
+        computes all three using one shared fit per channel, but returns only
+        the requested metrics.
         If fEI is mentioned, DFA is computed by default
     sampling_frequency : float
         The sample frequency in Hz.
@@ -653,13 +839,21 @@ def compute_band_biomarkers(
     bad_idxes : array, shape (1,)
         The indices of bad channels which will be ignored when DFA is computed. Will be NaNs.
         Default is empty list.
+    bin_num : int
+        Log-power histogram bins for bistability peak separation. Default 200.
 
     Returns
     -------
-    dfa_exponents_matrix : array, shape (n_channels,n_frequency_bins)
-        Computed DFA exponents per frequency bin
-    fei_values_matrix : array, shape (n_channels,n_frequency_bins)
-        Computed fEI values per frequency bin
+    output : dict[str, array]
+        Requested biomarkers, each with shape (n_channels,). fEI also includes
+        DFA. Bistability outputs are BiS, E/I_HPP, and E+I_HLS; see Bistability.
+        Bad channels are NaN.
+
+    Notes
+    -----
+    Bistability preprocessing consists of: bandpass filter, amplitude
+    envelope, downsample (if appropriate), trim one second at each edge, square,
+    and normalize by median power. DFA and fEI retain their original processing.
     """
 
     num_cores = multiprocessing.cpu_count()
@@ -690,8 +884,30 @@ def compute_band_biomarkers(
         verbose=0,
     )
 
+    if any(name in biomarkers_to_compute for name in _BISTABILITY_BIOMARKERS):
+        # Compute the envelope before resampling and trimming both edges.
+        info = mne.create_info(filtered_signal.shape[0], sampling_frequency, "eeg")
+        envelope = mne.io.RawArray(filtered_signal.copy(), info, verbose=False)
+        envelope.apply_hilbert(envelope=True, verbose=False)
+        downsample_frequency = int(round(frequency_range[1] * 5.0 / 10.0) * 10)
+        if 0 < downsample_frequency < sampling_frequency:
+            envelope.resample(downsample_frequency, verbose=False)
+        if envelope.times[-1] <= 2.0:
+            raise ValueError(
+                "Bistability requires more than two seconds before trimming"
+            )
+        envelope.crop(tmin=1.0, tmax=envelope.times[-1] - 1.0, include_tmax=True)
+        metrics = Bistability(envelope.get_data(), bin_num=bin_num, bad_idxes=bad_idxes)
+        for name, values in zip(_BISTABILITY_BIOMARKERS, metrics):
+            if name in biomarkers_to_compute:
+                output[name] = values
+
+    if not any(name in biomarkers_to_compute for name in ("DFA", "fEI")):
+        return output
+
+    trim_samples = int(round(sampling_frequency))
     filtered_signal = filtered_signal[
-        :, 1 * sampling_frequency : filtered_signal.shape[1] - 1 * sampling_frequency
+        :, trim_samples : filtered_signal.shape[1] - trim_samples
     ]
     num_channels, num_timepoints = np.shape(filtered_signal)
 
