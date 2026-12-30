@@ -9,6 +9,7 @@ from matplotlib import pyplot as plt
 
 from crosci.biomarkers import (
     DFA,
+    Bistability,
     compute_band_biomarkers,
     compute_spectrum_biomarkers,
     fEI,
@@ -63,38 +64,48 @@ def generate_signal_and_run(runtime="c"):
     )
     print("DFA array for amplitude envelope", DFA_array)
     print("fEI array for amplitude envelope", fEI_outliers_removed)
+    # For measured data, downsample the envelope and trim the edges first;
+    # compute_band_biomarkers handles this preprocessing automatically.
+    bis, hpp, hls = Bistability(amplitude_envelope)
+    print("BiS array for amplitude envelope", bis)
+    print("E/I_HPP array for amplitude envelope", hpp)
+    print("E+I_HLS array for amplitude envelope", hls)
 
     ##################################################################
     ########### 2. BIOMARKER COMPUTATION IN ONE FREQUENCY BAND
     # signal will be filtered in specified frequency band
     frequency_range = [8, 16]
-    # compute DFA and fEI across the spectrum
+    # The defaults include DFA, fEI, and all three bistability biomarkers.
     biomarkers = compute_band_biomarkers(
-        signal, sampling_frequency, frequency_range, runtime=runtime
+        signal,
+        sampling_frequency,
+        frequency_range,
+        runtime=runtime,
     )
     DFA_array = biomarkers["DFA"]
     fEI_array = biomarkers["fEI"]
     print("DFA array for frequency range", frequency_range, DFA_array)
     print("fEI array for frequency range", frequency_range, fEI_array)
+    for name in ("BiS", "E/I_HPP", "E+I_HLS"):
+        print(name, "array for frequency range", frequency_range, biomarkers[name])
 
     ##################################################################
     ########### 3. BIOMARKER COMPUTATION ACROSS THE FREQUENCY SPECTRUM
     #
     spectrum_range = [1, 45]
-    # compute DFA and fEI across the spectrum
+    # Compute power, DFA, fEI, and bistability across the spectrum.
     biomarkers = compute_spectrum_biomarkers(
-        signal, sampling_frequency, spectrum_range, runtime=runtime
+        signal,
+        sampling_frequency,
+        spectrum_range,
+        runtime=runtime,
     )
-    absolute_power_db_matrix = biomarkers["absolute_power_db"]
-    relative_power_matrix = biomarkers["relative_power"]
-    DFA_matrix = biomarkers["DFA"]
-    fEI_matrix = biomarkers["fEI"]
 
     # PLOTTING OF RESULTS
     # idx of channel to plot
     chan_to_plot = 0
 
-    # get all the frequency bins for which DFA/fEI were computed
+    # get all the frequency bins for which biomarkers were computed
     frequency_bins = get_frequency_bins(spectrum_range)
 
     # define the
@@ -107,28 +118,24 @@ def generate_signal_and_run(runtime="c"):
         )
     x_ticks = np.arange(len(frequency_bins))
 
-    fig, ax = plt.subplots(1, 4, figsize=(24, 5))
-    ax[0].plot(x_ticks, absolute_power_db_matrix[chan_to_plot, :])
-    ax[0].set_xlabel("Frequency (Hz)")
-    ax[0].set_ylabel("Absolute Power (dB)")
-    ax[0].set_xticks(x_ticks, x_labels, rotation=45)
-
-    ax[1].plot(x_ticks, relative_power_matrix[chan_to_plot, :])
-    ax[1].set_xlabel("Frequency (Hz)")
-    ax[1].set_ylabel("Relative Power")
-    ax[1].set_xticks(x_ticks, x_labels, rotation=45)
-    
-    ax[2].plot(x_ticks, DFA_matrix[chan_to_plot, :])
-    ax[2].set_xlabel("Frequency (Hz)")
-    ax[2].set_ylabel("DFA")
-    ax[2].set_xticks(x_ticks, x_labels, rotation=45)
-
-    # note that fE/I will be NaN in this case, so nothing will be swhon
-    ax[3].plot(x_ticks, fEI_matrix[chan_to_plot, :])
-    ax[3].set_xlabel("Frequency (Hz)")
-    ax[3].set_ylabel("fEI")
-    ax[3].set_xticklabels(x_labels)
-    ax[3].set_xticks(x_ticks, x_labels, rotation=45)
+    fig, axes = plt.subplots(2, 4, figsize=(24, 10))
+    labels = {
+        "absolute_power_db": "Absolute Power (dB)",
+        "relative_power": "Relative Power",
+        "DFA": "DFA",
+        "fEI": "fEI",
+        "BiS": "BiS",
+        "E/I_HPP": "E/I_HPP",
+        "E+I_HLS": "E+I_HLS (log10 power)",
+    }
+    # fEI can be NaN for random data when DFA is below its threshold.
+    for ax, (name, label) in zip(axes.flat, labels.items()):
+        ax.plot(x_ticks, biomarkers[name][chan_to_plot, :])
+        ax.set_xlabel("Frequency (Hz)")
+        ax.set_ylabel(label)
+        ax.set_xticks(x_ticks, x_labels, rotation=45)
+    axes.flat[-1].set_visible(False)
+    fig.tight_layout()
     plt.show()
 
 
